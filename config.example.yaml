@@ -1,0 +1,9 @@
+# Example configuration for certcheck
+sites:
+  - "https://baidu.com"
+
+# Connection timeout in seconds
+timeout_seconds: 5
+
+# Warn when a certificate expires in <= N days (0 disables warnings)
+warn_days: 30
