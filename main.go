@@ -1,11 +1,15 @@
 package main
 
 import (
+	"bytes"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
+	"net/http"
 	"net/url"
 	"os"
 	"strings"
@@ -16,9 +20,16 @@ import (
 )
 
 type Config struct {
-	Sites          []string `mapstructure:"sites"`
-	TimeoutSeconds int      `mapstructure:"timeout_seconds"`
-	WarnDays       int      `mapstructure:"warn_days"`
+	Sites            []string `mapstructure:"sites"`
+	TimeoutSeconds   int      `mapstructure:"timeout_seconds"`
+	WarnDays         int      `mapstructure:"warn_days"`
+	FeishuWebhookURL string   `mapstructure:"feishu_webhook_url"`
+}
+
+type certWarning struct {
+	Site     string
+	DaysLeft int
+	NotAfter time.Time
 }
 
 var (
@@ -45,6 +56,7 @@ var rootCmd = &cobra.Command{
 
 		now := time.Now()
 		invalidCount := 0
+		var warnings []certWarning
 
 		for _, raw := range cfg.Sites {
 			site := strings.TrimSpace(raw)
@@ -69,6 +81,11 @@ var rootCmd = &cobra.Command{
 				invalidCount++
 			} else if cfg.WarnDays > 0 && daysLeft <= cfg.WarnDays {
 				status = "warning"
+				warnings = append(warnings, certWarning{
+					Site:     display,
+					DaysLeft: daysLeft,
+					NotAfter: cert.NotAfter,
+				})
 			}
 
 			coloredStatus := colorizeStatus(status)
@@ -82,11 +99,16 @@ var rootCmd = &cobra.Command{
 			fmt.Printf("  Status:    %s\n", coloredStatus)
 		}
 
-		if invalidCount > 0 {
-			return fmt.Errorf("%d site(s) have invalid certificates", invalidCount)
+		var runErr error
+		if err := sendFeishuWarnings(cfg.FeishuWebhookURL, warnings, cfg.TimeoutSeconds); err != nil {
+			runErr = fmt.Errorf("send Feishu warning: %w", err)
 		}
 
-		return nil
+		if invalidCount > 0 {
+			runErr = errors.Join(runErr, fmt.Errorf("%d site(s) have invalid certificates", invalidCount))
+		}
+
+		return runErr
 	},
 }
 
@@ -109,6 +131,7 @@ func initConfig() {
 	viper.SetDefault("timeout_seconds", 5)
 	viper.SetDefault("warn_days", 0)
 	viper.SetDefault("sites", []string{})
+	viper.SetDefault("feishu_webhook_url", "")
 
 	if err := viper.ReadInConfig(); err != nil {
 		var notFound viper.ConfigFileNotFoundError
@@ -181,6 +204,73 @@ func colorizeStatus(status string) string {
 	default:
 		return colorGreen + status + colorReset
 	}
+}
+
+func sendFeishuWarnings(webhookURL string, warnings []certWarning, timeoutSeconds int) error {
+	webhookURL = strings.TrimSpace(webhookURL)
+	if webhookURL == "" || len(warnings) == 0 {
+		return nil
+	}
+
+	var message strings.Builder
+	fmt.Fprintf(&message, "证书到期预警（%d）", len(warnings))
+	for _, warning := range warnings {
+		fmt.Fprintf(
+			&message,
+			"\n- %s：剩余 %d 天，到期时间 %s",
+			warning.Site,
+			warning.DaysLeft,
+			warning.NotAfter.Format(time.RFC3339),
+		)
+	}
+
+	payload, err := json.Marshal(map[string]any{
+		"msg_type": "text",
+		"content": map[string]string{
+			"text": message.String(),
+		},
+	})
+	if err != nil {
+		return fmt.Errorf("marshal request: %w", err)
+	}
+
+	req, err := http.NewRequest(http.MethodPost, webhookURL, bytes.NewReader(payload))
+	if err != nil {
+		return fmt.Errorf("create request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+
+	client := &http.Client{Timeout: time.Duration(timeoutSeconds) * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return fmt.Errorf("read response: %w", err)
+	}
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		return fmt.Errorf("unexpected HTTP status %s: %s", resp.Status, strings.TrimSpace(string(body)))
+	}
+
+	var result struct {
+		Code          *int   `json:"code"`
+		StatusCode    *int   `json:"StatusCode"`
+		Msg           string `json:"msg"`
+		StatusMessage string `json:"StatusMessage"`
+	}
+	if len(body) > 0 && json.Unmarshal(body, &result) == nil {
+		if result.Code != nil && *result.Code != 0 {
+			return fmt.Errorf("Feishu returned code %d: %s", *result.Code, result.Msg)
+		}
+		if result.StatusCode != nil && *result.StatusCode != 0 {
+			return fmt.Errorf("Feishu returned status code %d: %s", *result.StatusCode, result.StatusMessage)
+		}
+	}
+
+	return nil
 }
 
 func main() {

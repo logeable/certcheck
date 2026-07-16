@@ -7,3 +7,7 @@ timeout_seconds: 5
 
 # Warn when a certificate expires in <= N days (0 disables warnings)
 warn_days: 30
+
+# Optional Feishu custom bot webhook. One aggregated message is sent when
+# one or more certificates have warning status.
+feishu_webhook_url: ""
